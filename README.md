@@ -99,8 +99,8 @@ sudo dnf install wl-clipboard  # or: xclip
 ### Install
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/shkeep.git
-cd shkeep
+git clone https://github.com/MrCaste/ShKeep.git
+cd ShKeep
 ./install.sh
 ```
 
