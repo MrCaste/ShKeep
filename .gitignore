@@ -1,0 +1,4 @@
+# Never commit password vaults or their backups
+*.db
+*.db.bak
+*.db.*

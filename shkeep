@@ -1,0 +1,602 @@
+#!/usr/bin/env bash
+#
+# shkeep - A KeePass-like password manager for the terminal, written in bash.
+#
+# The database is encrypted with AES-256-CBC (openssl) and the key is derived
+# from the master password with PBKDF2-SHA256 (600,000 iterations).
+# Decrypted data only lives in memory: it is never written to disk.
+#
+# Usage: shkeep [-f file.db] [-h] [-v]
+#
+# Optional environment variables:
+#   SHKEEP_DB             Database path
+#   SHKEEP_CLIP_TIMEOUT   Seconds before the clipboard is cleared (default 20)
+#   SHKEEP_IDLE_TIMEOUT   Seconds of inactivity before locking (default 300)
+#   SHKEEP_COLOR          auto | always | never (default auto)
+#   NO_COLOR              If set, disables colors (https://no-color.org)
+
+set -u
+umask 077
+
+readonly VERSION="1.0.0"
+readonly MAGIC="SHKEEP1"
+DB="${SHKEEP_DB:-$HOME/.local/share/shkeep/vault.db}"
+CLIP_TIMEOUT="${SHKEEP_CLIP_TIMEOUT:-20}"
+IDLE_TIMEOUT="${SHKEEP_IDLE_TIMEOUT:-300}"
+readonly CIPHER_OPTS=(-aes-256-cbc -pbkdf2 -iter 600000 -md sha256)
+readonly SYMBOLS='!@#$%&*()_+=?.,:;~^-'
+readonly GEN_MIN=20 GEN_MAX=128 MASTER_MIN=8
+
+MASTER=""
+CLIP_TOOL=""
+declare -a TITLES=() USERS=() PASSES=() DESCS=()
+
+# ─────────────────────────────── Helpers ───────────────────────────────
+
+use_color() {
+    [[ -n ${NO_COLOR:-} ]] && return 1
+    case ${SHKEEP_COLOR:-auto} in
+        always) return 0 ;;
+        never)  return 1 ;;
+        *)      [[ -t 1 ]] ;;
+    esac
+}
+
+if use_color; then
+    B=$'\e[1m'; D=$'\e[2m'; I=$'\e[3m'; N=$'\e[0m'
+    R=$'\e[91m'; G=$'\e[92m'; Y=$'\e[93m'; BL=$'\e[94m'; M=$'\e[95m'; C=$'\e[96m'; W=$'\e[97m'
+else
+    B=""; D=""; I=""; N=""; R=""; G=""; Y=""; BL=""; M=""; C=""; W=""
+fi
+
+# Messages: colored icon + text. Use hl to highlight values inside the text.
+msg_ok()   { printf ' %s✔%s %s\n' "$G$B" "$N" "$*"; }
+msg_err()  { printf ' %s✘%s %s%s%s\n' "$R$B" "$N" "$R" "$*" "$N" >&2; }
+msg_info() { printf ' %sℹ%s %s\n' "$C$B" "$N" "$*"; }
+msg_warn() { printf ' %s⚠%s %s%s%s\n' "$Y$B" "$N" "$Y" "$*" "$N"; }
+hl()       { printf '%s%s%s' "$W$B" "$1" "$N"; }
+section()  { printf '\n %s━━━ %s ━━━%s\n\n' "${2:-$M}$B" "$1" "$N"; }
+pause()    { read -rsn1 -p "$(printf '\n %s%sPress any key to continue...%s' "$D" "$I" "$N")" _; echo; }
+
+# Colored prompt. $1 = label, $2 = optional hint (shown dimmed)
+p() {
+    printf ' %s❯%s %s%s%s' "$C$B" "$N" "$B" "$1" "$N"
+    [[ -n ${2:-} ]] && printf ' %s[%s]%s' "$D" "$2" "$N"
+    printf ': '
+}
+
+# Prompt for read -e: readline needs color codes wrapped in \001 and \002
+rl() { printf '%s' "$1" | sed $'s/\e\\[[0-9;]*m/\001&\002/g'; }
+
+usage() {
+    cat <<USAGE
+${M}${B}shkeep${N} v$VERSION - a KeePass-like password manager for the terminal
+
+${B}Usage:${N} ${0##*/} ${C}[-f file.db] [-h] [-v]${N}
+
+  ${C}-f FILE${N}   Database to use ${D}(default: $DB)${N}
+  ${C}-h${N}        Show this help
+  ${C}-v${N}        Show the version
+
+${B}Environment:${N}
+  ${C}SHKEEP_DB${N}             Database path
+  ${C}SHKEEP_CLIP_TIMEOUT${N}   Seconds before the clipboard is cleared ${D}(default 20)${N}
+  ${C}SHKEEP_IDLE_TIMEOUT${N}   Seconds of inactivity before locking ${D}(default 300)${N}
+  ${C}SHKEEP_COLOR${N}          auto | always | never ${D}(default auto)${N}
+USAGE
+}
+
+# Reads a secret without echoing it. $1 = label, $2 = target variable
+read_secret() {
+    local -n _rs_out=$2
+    IFS= read -rs -p "$(printf ' %s🔒%s %s%s%s: ' "$Y" "$N" "$B" "$1" "$N")" _rs_out
+    echo
+}
+
+# Yes/no question. $1 = question, $2 = default answer (y/n)
+confirm() {
+    local ans hint
+    if [[ $2 == y ]]; then hint="${G}${B}Y${N}${D}/n${N}"; else hint="${D}y/${N}${R}${B}N${N}"; fi
+    read -rp "$(printf ' %s?%s %s %s[%s%s]%s ' "$Y$B" "$N" "$1" "$D" "$hint" "$D" "$N")" ans
+    ans=${ans:-$2}
+    [[ ${ans,,} == y* ]]
+}
+
+# Validates a 1-based entry number. $1 = input, $2 = target variable (0-based index)
+parse_index() {
+    local -n _pi_out=$2
+    if [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= ${#TITLES[@]} )); then
+        _pi_out=$((10#$1 - 1))
+        return 0
+    fi
+    return 1
+}
+
+cleanup() {
+    MASTER=""
+    PASSES=()
+    unset MASTER PASSES
+}
+
+on_interrupt() {
+    echo
+    msg_info "Exiting..."
+    exit 130
+}
+
+# ────────────────────────── Encryption / storage ───────────────────────
+
+# Every field is stored as base64 so it can hold any character.
+# An empty field is stored as "-" (which never appears in base64).
+b64e() { if [[ -z $1 ]]; then printf -- '-'; else printf '%s' "$1" | base64 | tr -d '\n'; fi; }
+b64d() { [[ $1 == "-" ]] || printf '%s' "$1" | base64 -d 2>/dev/null; }
+
+# The master password is handed to openssl through a file descriptor,
+# so it never shows up in the process list or in the environment.
+decrypt_db() {
+    openssl enc -d "${CIPHER_OPTS[@]}" -in "$DB" -pass fd:3 \
+        3< <(printf '%s\n' "$MASTER") 2>/dev/null
+}
+
+load_db() {
+    local plain body t u p d
+    plain=$(decrypt_db) || return 1
+    [[ ${plain%%$'\n'*} == "$MAGIC" ]] || return 1
+
+    TITLES=(); USERS=(); PASSES=(); DESCS=()
+    [[ $plain == *$'\n'* ]] && body=${plain#*$'\n'} || body=""
+
+    while IFS=$'\t' read -r t u p d; do
+        [[ -z $t ]] && continue
+        TITLES+=("$(b64d "$t")")
+        USERS+=("$(b64d "$u")")
+        PASSES+=("$(b64d "$p")")
+        DESCS+=("$(b64d "$d")")
+    done < <(printf '%s\n' "$body")
+    return 0
+}
+
+save_db() {
+    local data="$MAGIC"$'\n' i tmp
+    for i in "${!TITLES[@]}"; do
+        data+="$(b64e "${TITLES[i]}")"$'\t'"$(b64e "${USERS[i]}")"$'\t'
+        data+="$(b64e "${PASSES[i]}")"$'\t'"$(b64e "${DESCS[i]}")"$'\n'
+    done
+
+    tmp=$(mktemp "${DB}.XXXXXX") || { msg_err "Could not create a temporary file"; return 1; }
+    if printf '%s' "$data" | openssl enc -e -salt "${CIPHER_OPTS[@]}" -out "$tmp" \
+            -pass fd:3 3< <(printf '%s\n' "$MASTER") 2>/dev/null; then
+        [[ -f $DB ]] && cp -p "$DB" "$DB.bak"
+        mv -f "$tmp" "$DB"
+    else
+        rm -f "$tmp"
+        msg_err "Failed to encrypt and save the database"
+        return 1
+    fi
+}
+
+# Asks for a new master password twice. $1 = target variable
+ask_new_master() {
+    local -n _nm_out=$1
+    local p1 p2
+    while :; do
+        read_secret "New master password" p1
+        if (( ${#p1} < MASTER_MIN )); then msg_err "It must be at least $MASTER_MIN characters long"; continue; fi
+        read_secret "Repeat the master password" p2
+        [[ $p1 == "$p2" ]] && break
+        msg_err "Passwords do not match"
+    done
+    _nm_out=$p1
+}
+
+unlock() {
+    local tries=0
+    printf '\n %s%sShKeep%s %sv%s%s\n\n' "$M" "$B" "$N" "$D" "$VERSION" "$N"
+    if [[ ! -f $DB ]]; then
+        msg_info "No database found at: $(hl "$DB")"
+        confirm "Create a new one?" y || exit 0
+        mkdir -p "$(dirname "$DB")" || { msg_err "Could not create the directory"; exit 1; }
+        ask_new_master MASTER
+        save_db || exit 1
+        msg_ok "Database created at $(hl "$DB")"
+        sleep 1
+        return 0
+    fi
+
+    msg_info "Database: ${D}$DB${N}"
+    while (( tries < 3 )); do
+        read_secret "Master password" MASTER
+        printf ' %sDecrypting...%s\r' "$D" "$N"
+        if load_db; then
+            msg_ok "Database unlocked"
+            return 0
+        fi
+        (( tries++ ))
+        msg_err "Wrong password or corrupted database ($tries/3)"
+        sleep 1
+    done
+    msg_err "Too many failed attempts"
+    exit 1
+}
+
+# ─────────────────────────────── Clipboard ─────────────────────────────
+
+clip_get() {
+    case $CLIP_TOOL in
+        wl)  wl-paste -n 2>/dev/null ;;
+        x)   xclip -selection clipboard -o 2>/dev/null ;;
+        xs)  xsel --clipboard --output 2>/dev/null ;;
+        mac) pbpaste 2>/dev/null ;;
+    esac
+}
+
+clip_clear() {
+    case $CLIP_TOOL in
+        wl)  wl-copy --clear 2>/dev/null ;;
+        x)   printf '' | xclip -selection clipboard -in >/dev/null 2>&1 ;;
+        xs)  xsel --clipboard --clear 2>/dev/null ;;
+        mac) printf '' | pbcopy ;;
+    esac
+}
+
+clip_copy() {
+    local val=$1
+    if [[ -n ${WAYLAND_DISPLAY:-} ]] && command -v wl-copy >/dev/null; then
+        CLIP_TOOL=wl
+        printf '%s' "$val" | wl-copy 2>/dev/null || return 1
+    elif [[ -n ${DISPLAY:-} ]] && command -v xclip >/dev/null; then
+        CLIP_TOOL=x
+        printf '%s' "$val" | xclip -selection clipboard -in >/dev/null 2>&1 || return 1
+    elif [[ -n ${DISPLAY:-} ]] && command -v xsel >/dev/null; then
+        CLIP_TOOL=xs
+        printf '%s' "$val" | xsel --clipboard --input 2>/dev/null || return 1
+    elif command -v pbcopy >/dev/null; then
+        CLIP_TOOL=mac
+        printf '%s' "$val" | pbcopy || return 1
+    else
+        msg_err "No clipboard available (install wl-clipboard, xclip or xsel)"
+        return 1
+    fi
+    # Clear the clipboard after the timeout, but only if it still holds our value
+    ( sleep "$CLIP_TIMEOUT"; [[ "$(clip_get)" == "$val" ]] && clip_clear ) \
+        </dev/null >/dev/null 2>&1 &
+    disown
+}
+
+# ─────────────────────────────── Passwords ─────────────────────────────
+
+# $1 = length, $2 = include symbols (1/0)
+gen_password() {
+    local len=$1 sym=$2 set='A-Za-z0-9' pw
+    (( sym )) && set+=$SYMBOLS
+    while :; do
+        pw=$(LC_ALL=C tr -dc "$set" </dev/urandom 2>/dev/null | head -c "$len")
+        [[ $pw =~ [a-z] && $pw =~ [A-Z] && $pw =~ [0-9] ]] || continue
+        if (( sym )) && [[ ! $pw =~ [^A-Za-z0-9] ]]; then continue; fi
+        break
+    done
+    printf '%s' "$pw"
+}
+
+# Prints a password coloring each character class
+color_pw() {
+    local pw=$1 out="" ch i
+    for (( i = 0; i < ${#pw}; i++ )); do
+        ch=${pw:i:1}
+        case $ch in
+            [0-9])     out+="$BL$ch" ;;
+            [A-Za-z])  out+="$W$ch" ;;
+            *)         out+="$M$ch" ;;
+        esac
+    done
+    printf '%s%s%s' "$B" "$out" "$N"
+}
+
+# Asks for length and whether to use symbols. $1 = length var, $2 = symbols var
+ask_gen_params() {
+    local -n _gp_len=$1 _gp_sym=$2
+    local l
+    while :; do
+        read -rp "$(p "Length" "$GEN_MIN-$GEN_MAX, Enter = $GEN_MIN")" l
+        l=${l:-$GEN_MIN}
+        if [[ $l =~ ^[0-9]+$ ]] && (( 10#$l >= GEN_MIN && 10#$l <= GEN_MAX )); then
+            _gp_len=$((10#$l)); break
+        fi
+        msg_err "Invalid length: it must be between $GEN_MIN and $GEN_MAX"
+    done
+    if confirm "Include symbols?" y; then _gp_sym=1; else _gp_sym=0; fi
+}
+
+# Chooses a password (typed or generated). $1 = target variable
+choose_password() {
+    local -n _cp_out=$1
+    local opt p1 p2 len sym
+    printf '   %s1%s  Type it manually\n' "$Y$B" "$N"
+    printf '   %s2%s  Generate a random one %s(recommended)%s\n' "$G$B" "$N" "$D" "$N"
+    read -rp "$(p "Option" "Enter = 2")" opt
+    case ${opt:-2} in
+        1)
+            while :; do
+                read_secret "Password" p1
+                if [[ -z $p1 ]]; then msg_err "The password cannot be empty"; continue; fi
+                read_secret "Repeat the password" p2
+                [[ $p1 == "$p2" ]] && break
+                msg_err "Passwords do not match"
+            done
+            _cp_out=$p1
+            ;;
+        2)
+            ask_gen_params len sym
+            _cp_out=$(gen_password "$len" "$sym")
+            msg_ok "Password generated ($(hl "$len") characters)"
+            ;;
+        *)
+            msg_err "Invalid option"
+            return 1
+            ;;
+    esac
+}
+
+# ──────────────────────────────── Entries ──────────────────────────────
+
+# Truncates/pads a string to N characters (counts characters, not bytes)
+fit() {
+    local s=${1:0:$2}
+    printf '%s%*s' "$s" $(( $2 - ${#s} )) ""
+}
+
+print_table() {
+    local i user
+    if (( ${#TITLES[@]} == 0 )); then
+        msg_warn "The database is empty. Use option 2 to add an entry."
+        return 1
+    fi
+    printf ' %s%s %s %s %s %s%s\n' "$BL$B" "$(fit "#" 4)" "$(fit "TITLE" 22)" \
+        "$(fit "USERNAME" 24)" "$(fit "PASSWORD" 12)" "DESCRIPTION" "$N"
+    printf ' %s%s%s\n' "$BL$D" "────────────────────────────────────────────────────────────────────────────────" "$N"
+    for i in "${!TITLES[@]}"; do
+        if [[ -n ${USERS[i]} ]]; then
+            user="$C$(fit "${USERS[i]}" 24)$N"
+        else
+            user="$D$(fit "—" 24)$N"
+        fi
+        printf ' %s%s%s %s%s%s %s %s%s%s %s\n' \
+            "$Y$B" "$(fit "$((i + 1))" 4)" "$N" \
+            "$W$B" "$(fit "${TITLES[i]}" 22)" "$N" \
+            "$user" \
+            "$M" "$(fit "••••••••" 12)" "$N" \
+            "${DESCS[i]:0:40}"
+    done
+    echo
+}
+
+# Shows the table and asks for an entry number. $1 = target variable (index)
+select_entry() {
+    local n
+    print_table || return 1
+    read -rp "$(p "Entry number" "Enter = cancel")" n
+    [[ -z $n ]] && return 1
+    parse_index "$n" "$1" && return 0
+    msg_err "Invalid entry number"
+    return 1
+}
+
+print_entry() {
+    local i=$1
+    printf '  %s┌─%s %s%s%s\n' "$BL" "$N" "$W$B" "${TITLES[i]}" "$N"
+    printf '  %s│%s %s%-12s%s %s%s%s\n' "$BL" "$N" "$D" "Username" "$N" "$C" "${USERS[i]:-—}" "$N"
+    printf '  %s│%s %s%-12s%s %s%s%s\n' "$BL" "$N" "$D" "Password" "$N" "$M" "••••••••" "$N"
+    printf '  %s│%s %s%-12s%s %s\n' "$BL" "$N" "$D" "Description" "$N" "${DESCS[i]:-—}"
+    printf '  %s└─%s\n' "$BL" "$N"
+}
+
+action_list() {
+    local n i
+    section "Entries" "$BL"
+    print_table
+    if (( ${#TITLES[@]} > 0 )); then
+        read -rp "$(p "Show entry details" "number, Enter = back")" n
+        parse_index "$n" i || return
+        echo
+        print_entry "$i"
+    fi
+    pause
+}
+
+action_add() {
+    local title user pass desc
+    section "New entry" "$G"
+    while :; do
+        read -erp "$(rl "$(p "Title")")" title
+        [[ -n $title ]] && break
+        msg_err "The title is required"
+    done
+    read -erp "$(rl "$(p "Username")")" user
+    choose_password pass || { pause; return; }
+    read -erp "$(rl "$(p "Description")")" desc
+
+    TITLES+=("$title"); USERS+=("$user"); PASSES+=("$pass"); DESCS+=("$desc")
+    if save_db; then echo; msg_ok "Entry $(hl "$title") saved"; fi
+    pause
+}
+
+action_copy_user() {
+    local i
+    section "Copy username" "$C"
+    select_entry i || { pause; return; }
+    if [[ -z ${USERS[i]} ]]; then
+        msg_err "This entry has no username"
+    elif clip_copy "${USERS[i]}"; then
+        msg_ok "Username of $(hl "${TITLES[i]}") copied ${D}(cleared in ${CLIP_TIMEOUT}s)${N}"
+    fi
+    pause
+}
+
+action_copy_pass() {
+    local i
+    section "Copy password" "$C"
+    select_entry i || { pause; return; }
+    if clip_copy "${PASSES[i]}"; then
+        msg_ok "Password of $(hl "${TITLES[i]}") copied ${D}(cleared in ${CLIP_TIMEOUT}s)${N}"
+    fi
+    pause
+}
+
+action_edit_pass() {
+    local i pass
+    section "Change password" "$Y"
+    select_entry i || { pause; return; }
+    msg_info "New password for $(hl "${TITLES[i]}"):"
+    choose_password pass || { pause; return; }
+    PASSES[i]=$pass
+    if save_db; then msg_ok "Password of $(hl "${TITLES[i]}") updated"; fi
+    pause
+}
+
+action_edit_desc() {
+    local i desc
+    section "Change description" "$Y"
+    select_entry i || { pause; return; }
+    msg_info "Edit the description of $(hl "${TITLES[i]}") ${D}(Enter to save)${N}"
+    read -erp "$(rl "$(p "Description")")" -i "${DESCS[i]}" desc
+    DESCS[i]=$desc
+    if save_db; then msg_ok "Description of $(hl "${TITLES[i]}") updated"; fi
+    pause
+}
+
+action_generate() {
+    local len sym pw
+    section "Password generator" "$M"
+    ask_gen_params len sym
+    pw=$(gen_password "$len" "$sym")
+    echo
+    printf '   %s\n\n' "$(color_pw "$pw")"
+    printf '   %sLegend:%s %sletters%s  %sdigits%s  %ssymbols%s\n\n' \
+        "$D" "$N" "$W$B" "$N" "$BL$B" "$N" "$M$B" "$N"
+    if confirm "Copy to clipboard?" y; then
+        clip_copy "$pw" && msg_ok "Copied ${D}(cleared in ${CLIP_TIMEOUT}s)${N}"
+    fi
+    pause
+}
+
+action_delete() {
+    local i title
+    section "Delete entry" "$R"
+    select_entry i || { pause; return; }
+    title=${TITLES[i]}
+    msg_warn "This action cannot be undone."
+    if confirm "Are you sure you want to delete $(hl "$title")?" n; then
+        unset 'TITLES[i]' 'USERS[i]' 'PASSES[i]' 'DESCS[i]'
+        TITLES=("${TITLES[@]}"); USERS=("${USERS[@]}")
+        PASSES=("${PASSES[@]}"); DESCS=("${DESCS[@]}")
+        if save_db; then msg_ok "Entry $(hl "$title") deleted"; fi
+    else
+        msg_info "Cancelled"
+    fi
+    pause
+}
+
+action_change_master() {
+    local cur new
+    section "Change master password" "$R"
+    read_secret "Current master password" cur
+    if [[ $cur != "$MASTER" ]]; then
+        msg_err "Wrong password"
+        pause; return
+    fi
+    ask_new_master new
+    MASTER=$new
+    if save_db; then
+        rm -f "$DB.bak"   # the backup was encrypted with the old password
+        msg_ok "Master password changed"
+    fi
+    pause
+}
+
+# ───────────────────────────────── Menu ────────────────────────────────
+
+# Centered line inside the header box. $1 = text, $2 = text color
+box_line() {
+    local w=38 t=$1 l r
+    l=$(( (w - ${#t}) / 2 )); r=$(( w - ${#t} - l ))
+    printf ' %s│%s%*s%s%s%s%*s%s│%s\n' "$C" "$N" "$l" "" "$2" "$t" "$N" "$r" "" "$C" "$N"
+}
+
+menu_group() { printf '\n  %s▌ %s%s\n' "$1$B" "$2" "$N"; }
+menu_item()  { printf '    %s%s%s  %s\n' "$1$B" "$2" "$N" "$3"; }
+
+show_menu() {
+    local n=${#TITLES[@]}
+    clear
+    printf ' %s╭──────────────────────────────────────╮%s\n' "$C" "$N"
+    box_line "ShKeep v$VERSION" "$M$B"
+    box_line "Terminal password manager" "$D"
+    printf ' %s╰──────────────────────────────────────╯%s\n' "$C" "$N"
+    printf '  %sDB:%s %s\n' "$D" "$N" "$DB"
+    printf '  %sEntries:%s %s%s%s   %sClipboard:%s %ss   %sAuto-lock:%s %ss\n' \
+        "$D" "$N" "$G$B" "$n" "$N" "$D" "$N" "$CLIP_TIMEOUT" "$D" "$N" "$IDLE_TIMEOUT"
+
+    menu_group "$BL" "ENTRIES"
+    menu_item "$BL" 1 "List entries"
+    menu_item "$BL" 2 "Add entry"
+    menu_group "$C" "CLIPBOARD"
+    menu_item "$C" 3 "Copy username"
+    menu_item "$C" 4 "Copy password"
+    menu_group "$Y" "EDIT"
+    menu_item "$Y" 5 "Change password"
+    menu_item "$Y" 6 "Change description"
+    menu_group "$M" "TOOLS"
+    menu_item "$M" 7 "Generate random password"
+    menu_group "$R" "MANAGE"
+    menu_item "$R" 8 "Delete entry"
+    menu_item "$R" 9 "Change master password"
+    echo
+    menu_item "$D" 0 "${D}Quit${N}"
+    echo
+}
+
+main() {
+    local opt choice
+    while getopts ":f:hv" opt; do
+        case $opt in
+            f) DB=$OPTARG ;;
+            h) usage; exit 0 ;;
+            v) echo "shkeep $VERSION"; exit 0 ;;
+            :) msg_err "Option -$OPTARG requires an argument"; exit 1 ;;
+            *) msg_err "Invalid option: -$OPTARG"; usage; exit 1 ;;
+        esac
+    done
+
+    command -v openssl >/dev/null || { msg_err "openssl is required"; exit 1; }
+
+    trap cleanup EXIT
+    trap on_interrupt INT TERM
+
+    unlock
+
+    while :; do
+        show_menu
+        if ! read -t "$IDLE_TIMEOUT" -rp "$(p "Choose an option" "0-9")" choice; then
+            echo
+            msg_warn "Session locked due to inactivity"
+            exit 0
+        fi
+        echo
+        case $choice in
+            1) action_list ;;
+            2) action_add ;;
+            3) action_copy_user ;;
+            4) action_copy_pass ;;
+            5) action_edit_pass ;;
+            6) action_edit_desc ;;
+            7) action_generate ;;
+            8) action_delete ;;
+            9) action_change_master ;;
+            0|q|Q) msg_ok "Goodbye! Database closed."; exit 0 ;;
+            *) msg_err "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+# Run only when executed, not when sourced (allows testing the functions)
+[[ ${BASH_SOURCE[0]} == "$0" ]] && main "$@"
