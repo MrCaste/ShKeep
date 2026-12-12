@@ -1,6 +1,9 @@
 <div align="center">
 
-# 🔐 shkeep
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/shkeep-logo-dark.png">
+  <img src="docs/assets/shkeep-logo.png" alt="ShKeep — your secrets, your terminal" width="600">
+</picture>
 
 **A KeePass-like password manager for your terminal, written in pure bash.**
 

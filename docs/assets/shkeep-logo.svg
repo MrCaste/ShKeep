@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420">
+  <title>ShKeep logo</title>
+  <desc>Minimalist ShKeep logo: a dark rounded shield with a terminal prompt and a small security keyhole, beside the ShKeep wordmark.</desc>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8B7CFF"/>
+      <stop offset="1" stop-color="#5B8CFF"/>
+    </linearGradient>
+  </defs>
+  <!-- Symbol -->
+  <g transform="translate(62 38)">
+    <path d="M170 8 300 55v105c0 91-53 158-130 194C93 318 40 251 40 160V55L170 8Z" fill="#171923" stroke="url(#g)" stroke-width="12" stroke-linejoin="round"/>
+    <path d="M170 39 270 75v84c0 71-39 126-100 159-61-33-100-88-100-159V75l100-36Z" fill="#202433"/>
+    <path d="m112 145 38 32-38 32" fill="none" stroke="#F4F5FF" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M166 211h58" fill="none" stroke="#8B7CFF" stroke-width="17" stroke-linecap="round"/>
+    <circle cx="224" cy="252" r="24" fill="url(#g)"/>
+    <path d="M224 241v22m-9-22a9 9 0 1 1 18 0" fill="none" stroke="#171923" stroke-width="7" stroke-linecap="round"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="420" y="245" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="126" font-weight="750" letter-spacing="-7" fill="#171923">Sh<tspan fill="#6F7FF5">Keep</tspan></text>
+  <text x="430" y="300" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="25" font-weight="500" letter-spacing="7" fill="#777D91">YOUR SECRETS. YOUR TERMINAL.</text>
+</svg>
