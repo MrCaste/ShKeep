@@ -6,10 +6,13 @@
 # from the master password with PBKDF2-SHA256 (600,000 iterations).
 # Decrypted data only lives in memory: it is never written to disk.
 #
-# Usage: shkeep [-f file.db] [-h] [-v]
+# Usage: shkeep [-f file.db | -d name] [-P file] [command [args]]
+#        Without a command, the interactive menu is opened.
+#        Run "shkeep -h" for the list of commands.
 #
 # Optional environment variables:
 #   SHKEEP_DB             Database path
+#   SHKEEP_DATA_DIR       Folder where named databases live
 #   SHKEEP_CLIP_TIMEOUT   Seconds before the clipboard is cleared (default 20)
 #   SHKEEP_IDLE_TIMEOUT   Seconds of inactivity before locking (default 300)
 #   SHKEEP_COLOR          auto | always | never (default auto)
@@ -18,9 +21,11 @@
 set -u
 umask 077
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 readonly MAGIC="SHKEEP1"
-DB="${SHKEEP_DB:-$HOME/.local/share/shkeep/vault.db}"
+DATA_DIR="${SHKEEP_DATA_DIR:-$HOME/.local/share/shkeep}"
+DATA_DIR=${DATA_DIR%/}
+DB="${SHKEEP_DB:-$DATA_DIR/vault.db}"
 CLIP_TIMEOUT="${SHKEEP_CLIP_TIMEOUT:-20}"
 IDLE_TIMEOUT="${SHKEEP_IDLE_TIMEOUT:-300}"
 readonly CIPHER_OPTS=(-aes-256-cbc -pbkdf2 -iter 600000 -md sha256)
@@ -29,6 +34,8 @@ readonly GEN_MIN=20 GEN_MAX=128 MASTER_MIN=8
 
 MASTER=""
 CLIP_TOOL=""
+PASS_FILE=""      # -P: where to read the master password from ("-" = stdin)
+INTERACTIVE=1     # 0 when running a command given as arguments
 declare -a TITLES=() USERS=() PASSES=() DESCS=()
 
 # ─────────────────────────────── Helpers ───────────────────────────────
@@ -69,17 +76,51 @@ p() {
 rl() { printf '%s' "$1" | sed $'s/\e\\[[0-9;]*m/\001&\002/g'; }
 
 usage() {
+    local me=${0##*/}
     cat <<USAGE
 ${M}${B}shkeep${N} v$VERSION - a KeePass-like password manager for the terminal
 
-${B}Usage:${N} ${0##*/} ${C}[-f file.db] [-h] [-v]${N}
+${B}Usage:${N} $me ${C}[options]${N}                    open the interactive menu
+       $me ${C}[options] COMMAND [args]${N}   run one action and exit
 
-  ${C}-f FILE${N}   Database to use ${D}(default: $DB)${N}
+${B}Options:${N}
+  ${C}-f FILE${N}   Database file to use ${D}(default: $DB)${N}
+  ${C}-d NAME${N}   Database by name, stored in ${D}$DATA_DIR/NAME.db${N}
+  ${C}-P FILE${N}   Read the master password from the first line of FILE ${D}(- = stdin)${N}
   ${C}-h${N}        Show this help
   ${C}-v${N}        Show the version
 
+${B}Entry commands:${N} ${D}(ENTRY = entry number or exact title)${N}
+  ${C}list${N}                               List entries (passwords hidden)
+  ${C}show${N} ENTRY                         Show the details of an entry
+  ${C}add${N} TITLE [-u USER] [-d DESC]      Add an entry. The password is generated
+      [-p] [-l LEN] [-n] [-c]          unless -p is given (then it is asked)
+  ${C}copy-user${N} ENTRY                    Copy the username to the clipboard
+  ${C}copy-pass${N} ENTRY                    Copy the password to the clipboard
+  ${C}set-pass${N} ENTRY [-p] [-l LEN] [-n] [-c]
+                                     Change the password (generated or -p)
+  ${C}set-desc${N} ENTRY DESCRIPTION         Change the description ("" clears it)
+  ${C}delete${N} ENTRY [-y]                  Delete an entry
+  ${C}change-master${N}                      Change the master password
+  ${C}generate${N} [-l LEN] [-n] [-c]        Generate a random password
+
+${B}Database commands:${N} ${D}(NAME = name or path; default: the current database)${N}
+  ${C}db list${N}                            List the databases in $DATA_DIR
+  ${C}db create${N} [NAME]                   Create a new database
+  ${C}db delete${N} [NAME] [-y]              Delete a database (asks its master password)
+
+${B}Command flags:${N}
+  ${C}-p${N} type the password   ${C}-l LEN${N} length $GEN_MIN-$GEN_MAX ${D}(default $GEN_MIN)${N}   ${C}-n${N} no symbols
+  ${C}-c${N} copy the password to the clipboard   ${C}-y${N} do not ask for confirmation
+
+${B}Passwords:${N} they are never accepted as arguments. In a terminal they are
+asked for; otherwise they are read from stdin, one per line and in order
+(master password first). Example:
+  ${D}printf '%s\\n' "\$MASTER" | $me -P - copy-pass GitHub${N}
+
 ${B}Environment:${N}
   ${C}SHKEEP_DB${N}             Database path
+  ${C}SHKEEP_DATA_DIR${N}       Folder for named databases ${D}(default ~/.local/share/shkeep)${N}
   ${C}SHKEEP_CLIP_TIMEOUT${N}   Seconds before the clipboard is cleared ${D}(default 20)${N}
   ${C}SHKEEP_IDLE_TIMEOUT${N}   Seconds of inactivity before locking ${D}(default 300)${N}
   ${C}SHKEEP_COLOR${N}          auto | always | never ${D}(default auto)${N}
@@ -90,7 +131,7 @@ USAGE
 read_secret() {
     local -n _rs_out=$2
     IFS= read -rs -p "$(printf ' %s🔒%s %s%s%s: ' "$Y" "$N" "$B" "$1" "$N")" _rs_out
-    echo
+    echo >&2
 }
 
 # Yes/no question. $1 = question, $2 = default answer (y/n)
@@ -111,6 +152,9 @@ parse_index() {
     fi
     return 1
 }
+
+# Valid length for generated passwords
+valid_len() { [[ $1 =~ ^[0-9]+$ ]] && (( 10#$1 >= GEN_MIN && 10#$1 <= GEN_MAX )); }
 
 cleanup() {
     MASTER=""
@@ -133,9 +177,21 @@ b64d() { [[ $1 == "-" ]] || printf '%s' "$1" | base64 -d 2>/dev/null; }
 
 # The master password is handed to openssl through a file descriptor,
 # so it never shows up in the process list or in the environment.
-decrypt_db() {
-    openssl enc -d "${CIPHER_OPTS[@]}" -in "$DB" -pass fd:3 \
-        3< <(printf '%s\n' "$MASTER") 2>/dev/null
+# $1 = file, $2 = master password
+decrypt_file() {
+    # A wrong password yields garbage: drop NUL bytes so bash does not warn about them.
+    # (Callers detect a wrong password through the MAGIC header.)
+    openssl enc -d "${CIPHER_OPTS[@]}" -in "$1" -pass fd:3 \
+        3< <(printf '%s\n' "$2") 2>/dev/null | tr -d '\0'
+}
+
+decrypt_db() { decrypt_file "$DB" "$MASTER"; }
+
+# Checks that a master password opens a database. $1 = file, $2 = password
+check_db_pass() {
+    local plain
+    plain=$(decrypt_file "$1" "$2") || return 1
+    [[ ${plain%%$'\n'*} == "$MAGIC" ]]
 }
 
 load_db() {
@@ -156,23 +212,29 @@ load_db() {
     return 0
 }
 
-save_db() {
-    local data="$MAGIC"$'\n' i tmp
-    for i in "${!TITLES[@]}"; do
-        data+="$(b64e "${TITLES[i]}")"$'\t'"$(b64e "${USERS[i]}")"$'\t'
-        data+="$(b64e "${PASSES[i]}")"$'\t'"$(b64e "${DESCS[i]}")"$'\n'
-    done
-
-    tmp=$(mktemp "${DB}.XXXXXX") || { msg_err "Could not create a temporary file"; return 1; }
-    if printf '%s' "$data" | openssl enc -e -salt "${CIPHER_OPTS[@]}" -out "$tmp" \
-            -pass fd:3 3< <(printf '%s\n' "$MASTER") 2>/dev/null; then
-        [[ -f $DB ]] && cp -p "$DB" "$DB.bak"
-        mv -f "$tmp" "$DB"
+# Encrypts data into a file, keeping the previous version as .bak.
+# $1 = file, $2 = master password, $3 = plain data
+write_db() {
+    local file=$1 tmp
+    tmp=$(mktemp "${file}.XXXXXX") || { msg_err "Could not create a temporary file"; return 1; }
+    if printf '%s' "$3" | openssl enc -e -salt "${CIPHER_OPTS[@]}" -out "$tmp" \
+            -pass fd:3 3< <(printf '%s\n' "$2") 2>/dev/null; then
+        [[ -f $file ]] && cp -p "$file" "$file.bak"
+        mv -f "$tmp" "$file"
     else
         rm -f "$tmp"
         msg_err "Failed to encrypt and save the database"
         return 1
     fi
+}
+
+save_db() {
+    local data="$MAGIC"$'\n' i
+    for i in "${!TITLES[@]}"; do
+        data+="$(b64e "${TITLES[i]}")"$'\t'"$(b64e "${USERS[i]}")"$'\t'
+        data+="$(b64e "${PASSES[i]}")"$'\t'"$(b64e "${DESCS[i]}")"$'\n'
+    done
+    write_db "$DB" "$MASTER" "$data"
 }
 
 # Asks for a new master password twice. $1 = target variable
@@ -189,33 +251,112 @@ ask_new_master() {
     _nm_out=$p1
 }
 
+# ─────────────────────────────── Databases ─────────────────────────────
+
+# Turns a database name or path into a file path. $1 = name or path, $2 = target variable
+# A value with a "/" is a path; anything else is a name inside DATA_DIR.
+resolve_db() {
+    local -n _rd_out=$2
+    local x=$1
+    if [[ $x == */* ]]; then _rd_out=$x; return 0; fi
+    x=${x%.db}
+    if [[ ! $x =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        msg_err "Invalid database name: $1 (use letters, digits, '.', '_' and '-', or give a path)"
+        return 1
+    fi
+    _rd_out="$DATA_DIR/$x.db"
+}
+
+# Short name for a database: its name if it lives in DATA_DIR, else its path
+db_label() {
+    local f=$1
+    if [[ ${f%/*} == "$DATA_DIR" ]]; then f=${f##*/}; printf '%s' "${f%.db}"; else printf '%s' "$f"; fi
+}
+
+# Fills an array with the databases in DATA_DIR (plus the current one). $1 = array name
+list_dbs() {
+    local -n _ld_out=$1
+    local f found=0
+    _ld_out=()
+    for f in "$DATA_DIR"/*.db; do
+        [[ -f $f ]] || continue
+        _ld_out+=("$f")
+        [[ $f -ef $DB ]] && found=1
+    done
+    (( ! found )) && [[ -f $DB ]] && _ld_out+=("$DB")
+    return 0
+}
+
+# Prints a numbered table of databases. $1 = array name
+print_dbs() {
+    local -n _pd_in=$1
+    local i f name mod
+    if (( ${#_pd_in[@]} == 0 )); then
+        msg_warn "No databases found in $DATA_DIR"
+        return 1
+    fi
+    printf ' %s%s %s %s %s%s\n' "$BL$B" "$(fit "#" 4)" "$(fit "NAME" 22)" "$(fit "MODIFIED" 18)" "FILE" "$N"
+    printf ' %s%s%s\n' "$BL$D" "────────────────────────────────────────────────────────────────────────────────" "$N"
+    for i in "${!_pd_in[@]}"; do
+        f=${_pd_in[i]}
+        name=$(db_label "$f")
+        mod=$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "?")
+        printf ' %s%s%s %s%s%s %s %s%s%s' \
+            "$Y$B" "$(fit "$((i + 1))" 4)" "$N" "$W$B" "$(fit "$name" 22)" "$N" \
+            "$(fit "$mod" 18)" "$D" "$f" "$N"
+        [[ $f -ef $DB ]] && printf '  %s● current%s' "$G$B" "$N"
+        echo
+    done
+    echo
+}
+
+# Creates an empty database. $1 = file, $2 = master password
+create_db() {
+    mkdir -p "$(dirname "$1")" || { msg_err "Could not create the directory"; return 1; }
+    write_db "$1" "$2" "$MAGIC"$'\n'
+}
+
+# Deletes a database and its backup. $1 = file
+delete_db_files() {
+    rm -f -- "$1" "$1.bak" || { msg_err "Could not delete $1"; return 1; }
+}
+
+# Opens another database, keeping the current one if it fails. $1 = file, $2 = password
+open_db() {
+    local old_db=$DB old_master=$MASTER
+    DB=$1; MASTER=$2
+    load_db && return 0
+    DB=$old_db; MASTER=$old_master
+    return 1
+}
+
 unlock() {
-    local tries=0
+    local tries=0 max=3
     printf '\n %s%sShKeep%s %sv%s%s\n\n' "$M" "$B" "$N" "$D" "$VERSION" "$N"
     if [[ ! -f $DB ]]; then
         msg_info "No database found at: $(hl "$DB")"
         confirm "Create a new one?" y || exit 0
-        mkdir -p "$(dirname "$DB")" || { msg_err "Could not create the directory"; exit 1; }
         ask_new_master MASTER
-        save_db || exit 1
+        create_db "$DB" "$MASTER" || exit 1
         msg_ok "Database created at $(hl "$DB")"
         sleep 1
         return 0
     fi
 
     msg_info "Database: ${D}$DB${N}"
-    while (( tries < 3 )); do
-        read_secret "Master password" MASTER
+    [[ -n $PASS_FILE ]] && max=1
+    while (( tries < max )); do
+        input_master "Master password" MASTER || exit 1
         printf ' %sDecrypting...%s\r' "$D" "$N"
         if load_db; then
             msg_ok "Database unlocked"
             return 0
         fi
         (( tries++ ))
-        msg_err "Wrong password or corrupted database ($tries/3)"
+        msg_err "Wrong password or corrupted database ($tries/$max)"
         sleep 1
     done
-    msg_err "Too many failed attempts"
+    (( max > 1 )) && msg_err "Too many failed attempts"
     exit 1
 }
 
@@ -299,7 +440,7 @@ ask_gen_params() {
     while :; do
         read -rp "$(p "Length" "$GEN_MIN-$GEN_MAX, Enter = $GEN_MIN")" l
         l=${l:-$GEN_MIN}
-        if [[ $l =~ ^[0-9]+$ ]] && (( 10#$l >= GEN_MIN && 10#$l <= GEN_MAX )); then
+        if valid_len "$l"; then
             _gp_len=$((10#$l)); break
         fi
         msg_err "Invalid length: it must be between $GEN_MIN and $GEN_MAX"
@@ -348,7 +489,11 @@ fit() {
 print_table() {
     local i user
     if (( ${#TITLES[@]} == 0 )); then
-        msg_warn "The database is empty. Use option 2 to add an entry."
+        if (( INTERACTIVE )); then
+            msg_warn "The database is empty. Use option 2 to add an entry."
+        else
+            msg_warn "The database is empty. Add an entry with: ${0##*/} add TITLE"
+        fi
         return 1
     fi
     printf ' %s%s %s %s %s %s%s\n' "$BL$B" "$(fit "#" 4)" "$(fit "TITLE" 22)" \
@@ -389,6 +534,16 @@ print_entry() {
     printf '  %s│%s %s%-12s%s %s\n' "$BL" "$N" "$D" "Description" "$N" "${DESCS[i]:-—}"
     printf '  %s└─%s\n' "$BL" "$N"
 }
+
+# Removes entry i from every array
+remove_entry() {
+    local i=$1
+    unset 'TITLES[i]' 'USERS[i]' 'PASSES[i]' 'DESCS[i]'
+    TITLES=("${TITLES[@]}"); USERS=("${USERS[@]}")
+    PASSES=("${PASSES[@]}"); DESCS=("${DESCS[@]}")
+}
+
+# ─────────────────────────── Interactive actions ───────────────────────
 
 action_list() {
     local n i
@@ -486,9 +641,7 @@ action_delete() {
     title=${TITLES[i]}
     msg_warn "This action cannot be undone."
     if confirm "Are you sure you want to delete $(hl "$title")?" n; then
-        unset 'TITLES[i]' 'USERS[i]' 'PASSES[i]' 'DESCS[i]'
-        TITLES=("${TITLES[@]}"); USERS=("${USERS[@]}")
-        PASSES=("${PASSES[@]}"); DESCS=("${DESCS[@]}")
+        remove_entry "$i"
         if save_db; then msg_ok "Entry $(hl "$title") deleted"; fi
     else
         msg_info "Cancelled"
@@ -513,6 +666,95 @@ action_change_master() {
     pause
 }
 
+# Shows the databases and asks for one. $1 = target variable (file path)
+select_db() {
+    local -n _sd_out=$1
+    local dbs n f
+    list_dbs dbs
+    print_dbs dbs
+    read -erp "$(rl "$(p "Database" "number, name or path, Enter = cancel")")" n
+    [[ -z $n ]] && return 1
+    if [[ $n =~ ^[0-9]+$ ]] && (( 10#$n >= 1 && 10#$n <= ${#dbs[@]} )); then
+        _sd_out=${dbs[10#$n - 1]}
+        return 0
+    fi
+    resolve_db "$n" f || return 1
+    _sd_out=$f
+}
+
+action_db_create() {
+    local name file new
+    section "Create database" "$G"
+    msg_info "A name creates ${D}$DATA_DIR/NAME.db${N}; you can also give a full path."
+    read -erp "$(rl "$(p "Name or path" "Enter = cancel")")" name
+    if [[ -z $name ]]; then msg_info "Cancelled"; pause; return; fi
+    resolve_db "$name" file || { pause; return; }
+    if [[ -e $file ]]; then
+        msg_err "A database already exists at $file"
+        pause; return
+    fi
+    ask_new_master new
+    if create_db "$file" "$new"; then
+        msg_ok "Database $(hl "$(db_label "$file")") created at ${D}$file${N}"
+        if confirm "Open it now?" y; then
+            DB=$file; MASTER=$new
+            TITLES=(); USERS=(); PASSES=(); DESCS=()
+            msg_ok "Now using $(hl "$(db_label "$DB")")"
+        fi
+    fi
+    new=""
+    pause
+}
+
+action_db_switch() {
+    local file pass
+    section "Switch database" "$C"
+    select_db file || { pause; return; }
+    if [[ $file -ef $DB ]]; then msg_info "That database is already open"; pause; return; fi
+    if [[ ! -f $file ]]; then msg_err "No database found at $file"; pause; return; fi
+    read_secret "Master password of $(db_label "$file")" pass
+    printf ' %sDecrypting...%s\r' "$D" "$N"
+    if open_db "$file" "$pass"; then
+        msg_ok "Now using $(hl "$(db_label "$DB")") ${D}(${#TITLES[@]} entries)${N}"
+    else
+        msg_err "Wrong password or corrupted database"
+    fi
+    pass=""
+    pause
+}
+
+action_db_delete() {
+    local file pass label current=0
+    section "Delete database" "$R"
+    select_db file || { pause; return; }
+    if [[ ! -f $file ]]; then msg_err "No database found at $file"; pause; return; fi
+    label=$(db_label "$file")
+    [[ $file -ef $DB ]] && current=1
+    echo
+    msg_warn "The database $(hl "$label")$Y and its backup will be deleted forever."
+    (( current )) && msg_warn "It is the database that is open right now: shkeep will close."
+    msg_info "Type its master password again to confirm."
+    read_secret "Master password of $label" pass
+    printf ' %sChecking...%s\r' "$D" "$N"
+    if ! check_db_pass "$file" "$pass"; then
+        pass=""
+        msg_err "Wrong password. The database was not deleted."
+        pause; return
+    fi
+    pass=""
+    if ! confirm "Delete the database $(hl "$label") permanently?" n; then
+        msg_info "Cancelled"; pause; return
+    fi
+    delete_db_files "$file" || { pause; return; }
+    msg_ok "Database $(hl "$label") deleted"
+    if (( current )); then
+        pause
+        msg_info "The open database no longer exists. Goodbye!"
+        exit 0
+    fi
+    pause
+}
+
 # ───────────────────────────────── Menu ────────────────────────────────
 
 # Centered line inside the header box. $1 = text, $2 = text color
@@ -523,7 +765,7 @@ box_line() {
 }
 
 menu_group() { printf '\n  %s▌ %s%s\n' "$1$B" "$2" "$N"; }
-menu_item()  { printf '    %s%s%s  %s\n' "$1$B" "$2" "$N" "$3"; }
+menu_item()  { printf '    %s%2s%s  %s\n' "$1$B" "$2" "$N" "$3"; }
 
 show_menu() {
     local n=${#TITLES[@]}
@@ -532,7 +774,7 @@ show_menu() {
     box_line "ShKeep v$VERSION" "$M$B"
     box_line "Terminal password manager" "$D"
     printf ' %s╰──────────────────────────────────────╯%s\n' "$C" "$N"
-    printf '  %sDB:%s %s\n' "$D" "$N" "$DB"
+    printf '  %sDB:%s %s%s%s %s(%s)%s\n' "$D" "$N" "$W$B" "$(db_label "$DB")" "$N" "$D" "$DB" "$N"
     printf '  %sEntries:%s %s%s%s   %sClipboard:%s %ss   %sAuto-lock:%s %ss\n' \
         "$D" "$N" "$G$B" "$n" "$N" "$D" "$N" "$CLIP_TIMEOUT" "$D" "$N" "$IDLE_TIMEOUT"
 
@@ -550,52 +792,432 @@ show_menu() {
     menu_group "$R" "MANAGE"
     menu_item "$R" 8 "Delete entry"
     menu_item "$R" 9 "Change master password"
+    menu_group "$G" "DATABASES"
+    menu_item "$G" 10 "Create database"
+    menu_item "$G" 11 "Switch database"
+    menu_item "$G" 12 "Delete database"
     echo
     menu_item "$D" 0 "${D}Quit${N}"
     echo
 }
 
-main() {
-    local opt choice
-    while getopts ":f:hv" opt; do
-        case $opt in
-            f) DB=$OPTARG ;;
-            h) usage; exit 0 ;;
-            v) echo "shkeep $VERSION"; exit 0 ;;
-            :) msg_err "Option -$OPTARG requires an argument"; exit 1 ;;
-            *) msg_err "Invalid option: -$OPTARG"; usage; exit 1 ;;
-        esac
-    done
-
-    command -v openssl >/dev/null || { msg_err "openssl is required"; exit 1; }
-
-    trap cleanup EXIT
-    trap on_interrupt INT TERM
-
+interactive() {
+    local choice
     unlock
-
     while :; do
         show_menu
-        if ! read -t "$IDLE_TIMEOUT" -rp "$(p "Choose an option" "0-9")" choice; then
+        if ! read -t "$IDLE_TIMEOUT" -rp "$(p "Choose an option" "0-12")" choice; then
             echo
             msg_warn "Session locked due to inactivity"
             exit 0
         fi
         echo
         case $choice in
-            1) action_list ;;
-            2) action_add ;;
-            3) action_copy_user ;;
-            4) action_copy_pass ;;
-            5) action_edit_pass ;;
-            6) action_edit_desc ;;
-            7) action_generate ;;
-            8) action_delete ;;
-            9) action_change_master ;;
+            1)  action_list ;;
+            2)  action_add ;;
+            3)  action_copy_user ;;
+            4)  action_copy_pass ;;
+            5)  action_edit_pass ;;
+            6)  action_edit_desc ;;
+            7)  action_generate ;;
+            8)  action_delete ;;
+            9)  action_change_master ;;
+            10) action_db_create ;;
+            11) action_db_switch ;;
+            12) action_db_delete ;;
             0|q|Q) msg_ok "Goodbye! Database closed."; exit 0 ;;
             *) msg_err "Invalid option"; sleep 1 ;;
         esac
     done
+}
+
+# ───────────────────────── Command line (no menu) ──────────────────────
+
+# Reads a secret: asked for in a terminal, else the next line of stdin.
+# $1 = label, $2 = target variable
+input_secret() {
+    local -n _is_out=$2
+    if [[ -t 0 ]]; then
+        read_secret "$1" _is_out
+    elif ! IFS= read -r _is_out && [[ -z $_is_out ]]; then
+        msg_err "Expected the $1 on standard input"
+        return 1
+    fi
+}
+
+# Reads a master password, honoring -P. $1 = label, $2 = target variable
+input_master() {
+    local -n _im_out=$2
+    if [[ -z $PASS_FILE || $PASS_FILE == - ]]; then
+        input_secret "$1" _im_out
+        return
+    fi
+    if [[ ! -r $PASS_FILE ]]; then
+        msg_err "Cannot read the password file: $PASS_FILE"
+        return 1
+    fi
+    IFS= read -r _im_out < "$PASS_FILE" || [[ -n $_im_out ]] || {
+        msg_err "The password file is empty: $PASS_FILE"; return 1; }
+}
+
+# Reads a new master password. $1 = target variable, $2 = 1 to ignore -P
+input_new_master() {
+    local -n _inm_out=$1
+    local use_file=1
+    [[ ${2:-0} == 1 ]] && use_file=0
+    if [[ -t 0 ]] && { (( ! use_file )) || [[ -z $PASS_FILE || $PASS_FILE == - ]]; }; then
+        ask_new_master _inm_out
+        return 0
+    fi
+    if (( use_file )); then input_master "New master password" _inm_out || return 1
+    else input_secret "New master password" _inm_out || return 1
+    fi
+    if (( ${#_inm_out} < MASTER_MIN )); then
+        msg_err "The master password must be at least $MASTER_MIN characters long"
+        return 1
+    fi
+}
+
+# Unlocks $DB for a command, or exits
+cli_unlock() {
+    local tries=0 max=1
+    if [[ ! -f $DB ]]; then
+        msg_err "No database found at $DB (create it with: ${0##*/} db create)"
+        exit 1
+    fi
+    [[ -z $PASS_FILE && -t 0 ]] && max=3
+    while (( tries < max )); do
+        input_master "Master password" MASTER || exit 1
+        load_db && return 0
+        (( tries++ ))
+        msg_err "Wrong password or corrupted database ($tries/$max)"
+    done
+    exit 1
+}
+
+# Asks for confirmation unless -y was given. $1 = question, $2 = yes flag (1/0)
+cli_confirm() {
+    (( $2 )) && return 0
+    if [[ -t 0 ]]; then
+        confirm "$1" n && return 0
+        msg_info "Cancelled"
+        return 1
+    fi
+    msg_err "Confirmation needed: add -y to run it without asking"
+    return 1
+}
+
+# Finds an entry by number or exact title (case-insensitive). $1 = query, $2 = target variable
+resolve_entry() {
+    local -n _re_out=$2
+    local _re_i _re_q=${1,,} _re_m=()
+    parse_index "$1" _re_out && return 0
+    for _re_i in "${!TITLES[@]}"; do
+        [[ ${TITLES[_re_i],,} == "$_re_q" ]] && _re_m+=("$_re_i")
+    done
+    case ${#_re_m[@]} in
+        1) _re_out=${_re_m[0]}; return 0 ;;
+        0) msg_err "No entry matches: $1 (see: ${0##*/} list)" ;;
+        *) msg_err "Several entries are titled \"$1\": use its number instead (see: ${0##*/} list)" ;;
+    esac
+    return 1
+}
+
+# Gets a password for an entry. $1 = type it (1/0), $2 = length, $3 = symbols, $4 = target variable
+cli_password() {
+    local -n _cpw_out=$4
+    local p1 p2
+    if (( ! $1 )); then
+        _cpw_out=$(gen_password "$2" "$3")
+        return 0
+    fi
+    if [[ -t 0 ]]; then
+        read_secret "Password" p1
+        [[ -n $p1 ]] || { msg_err "The password cannot be empty"; return 1; }
+        read_secret "Repeat the password" p2
+        [[ $p1 == "$p2" ]] || { msg_err "Passwords do not match"; return 1; }
+    else
+        input_secret "password" p1 || return 1
+        [[ -n $p1 ]] || { msg_err "The password cannot be empty"; return 1; }
+    fi
+    _cpw_out=$p1
+}
+
+bad_usage() { msg_err "$*"; printf ' %sSee: %s -h%s\n' "$D" "${0##*/}" "$N" >&2; return 2; }
+
+# Option needing a value. $1 = option, $2 = number of remaining arguments
+need_val() { (( $2 >= 2 )) || bad_usage "Option $1 requires a value"; }
+
+# Parses -l LEN. $1 = value, $2 = target variable
+parse_len() {
+    local -n _pl_out=$2
+    valid_len "$1" || { bad_usage "Invalid length: $1 (it must be between $GEN_MIN and $GEN_MAX)"; return; }
+    _pl_out=$((10#$1))
+}
+
+copy_msg() { msg_ok "$1 of $(hl "$2") copied ${D}(cleared in ${CLIP_TIMEOUT}s)${N}"; }
+
+cmd_list() {
+    (( $# == 0 )) || { bad_usage "list takes no arguments"; return; }
+    cli_unlock
+    print_table
+    return 0
+}
+
+cmd_show() {
+    local i
+    (( $# == 1 )) || { bad_usage "Usage: show ENTRY"; return; }
+    cli_unlock
+    resolve_entry "$1" i || return 1
+    print_entry "$i"
+}
+
+cmd_add() {
+    local title="" user="" desc="" type=0 len=$GEN_MIN sym=1 copy=0 pass pos=()
+    while (( $# )); do
+        case $1 in
+            -u) need_val -u $# || return; user=$2; shift ;;
+            -d) need_val -d $# || return; desc=$2; shift ;;
+            -l) need_val -l $# || return; parse_len "$2" len || return; shift ;;
+            -p) type=1 ;;
+            -n) sym=0 ;;
+            -c) copy=1 ;;
+            --) shift; pos+=("$@"); break ;;
+            -?*) bad_usage "Unknown option for add: $1"; return ;;
+            *)  pos+=("$1") ;;
+        esac
+        shift
+    done
+    (( ${#pos[@]} == 1 )) || { bad_usage "Usage: add TITLE [-u USER] [-d DESC] [-p] [-l LEN] [-n] [-c]"; return; }
+    title=${pos[0]}
+    [[ -n $title ]] || { bad_usage "The title cannot be empty"; return; }
+
+    cli_unlock
+    cli_password "$type" "$len" "$sym" pass || return 1
+    TITLES+=("$title"); USERS+=("$user"); PASSES+=("$pass"); DESCS+=("$desc")
+    save_db || return 1
+    msg_ok "Entry $(hl "$title") saved as #${#TITLES[@]}"
+    if (( copy )); then clip_copy "$pass" && copy_msg "Password" "$title"; fi
+    return 0
+}
+
+cmd_copy_user() {
+    local i
+    (( $# == 1 )) || { bad_usage "Usage: copy-user ENTRY"; return; }
+    cli_unlock
+    resolve_entry "$1" i || return 1
+    [[ -n ${USERS[i]} ]] || { msg_err "This entry has no username"; return 1; }
+    clip_copy "${USERS[i]}" || return 1
+    copy_msg "Username" "${TITLES[i]}"
+}
+
+cmd_copy_pass() {
+    local i
+    (( $# == 1 )) || { bad_usage "Usage: copy-pass ENTRY"; return; }
+    cli_unlock
+    resolve_entry "$1" i || return 1
+    clip_copy "${PASSES[i]}" || return 1
+    copy_msg "Password" "${TITLES[i]}"
+}
+
+cmd_set_pass() {
+    local i type=0 len=$GEN_MIN sym=1 copy=0 pass pos=()
+    while (( $# )); do
+        case $1 in
+            -l) need_val -l $# || return; parse_len "$2" len || return; shift ;;
+            -p) type=1 ;;
+            -n) sym=0 ;;
+            -c) copy=1 ;;
+            --) shift; pos+=("$@"); break ;;
+            -?*) bad_usage "Unknown option for set-pass: $1"; return ;;
+            *)  pos+=("$1") ;;
+        esac
+        shift
+    done
+    (( ${#pos[@]} == 1 )) || { bad_usage "Usage: set-pass ENTRY [-p] [-l LEN] [-n] [-c]"; return; }
+    cli_unlock
+    resolve_entry "${pos[0]}" i || return 1
+    cli_password "$type" "$len" "$sym" pass || return 1
+    PASSES[i]=$pass
+    save_db || return 1
+    msg_ok "Password of $(hl "${TITLES[i]}") updated"
+    if (( copy )); then clip_copy "$pass" && copy_msg "Password" "${TITLES[i]}"; fi
+    return 0
+}
+
+cmd_set_desc() {
+    local i
+    (( $# == 2 )) || { bad_usage "Usage: set-desc ENTRY DESCRIPTION"; return; }
+    cli_unlock
+    resolve_entry "$1" i || return 1
+    DESCS[i]=$2
+    save_db || return 1
+    msg_ok "Description of $(hl "${TITLES[i]}") updated"
+}
+
+cmd_delete() {
+    local i yes=0 title pos=()
+    while (( $# )); do
+        case $1 in
+            -y) yes=1 ;;
+            --) shift; pos+=("$@"); break ;;
+            -?*) bad_usage "Unknown option for delete: $1"; return ;;
+            *)  pos+=("$1") ;;
+        esac
+        shift
+    done
+    (( ${#pos[@]} == 1 )) || { bad_usage "Usage: delete ENTRY [-y]"; return; }
+    cli_unlock
+    resolve_entry "${pos[0]}" i || return 1
+    title=${TITLES[i]}
+    cli_confirm "Delete the entry $(hl "$title")?" "$yes" || return 1
+    remove_entry "$i"
+    save_db || return 1
+    msg_ok "Entry $(hl "$title") deleted"
+}
+
+cmd_change_master() {
+    local new
+    (( $# == 0 )) || { bad_usage "change-master takes no arguments"; return; }
+    cli_unlock
+    input_new_master new 1 || return 1
+    MASTER=$new; new=""
+    save_db || return 1
+    rm -f "$DB.bak"   # the backup was encrypted with the old password
+    msg_ok "Master password changed"
+}
+
+cmd_generate() {
+    local len=$GEN_MIN sym=1 copy=0 pw
+    while (( $# )); do
+        case $1 in
+            -l) need_val -l $# || return; parse_len "$2" len || return; shift ;;
+            -n) sym=0 ;;
+            -c) copy=1 ;;
+            *)  bad_usage "Unknown argument for generate: $1"; return ;;
+        esac
+        shift
+    done
+    pw=$(gen_password "$len" "$sym")
+    if (( copy )); then
+        clip_copy "$pw" || return 1
+        msg_ok "Password of $(hl "$len") characters generated and copied ${D}(cleared in ${CLIP_TIMEOUT}s)${N}"
+    elif [[ -t 1 ]]; then
+        color_pw "$pw"; echo
+    else
+        printf '%s\n' "$pw"
+    fi
+}
+
+cmd_db_list() {
+    local dbs
+    (( $# == 0 )) || { bad_usage "db list takes no arguments"; return; }
+    list_dbs dbs
+    print_dbs dbs
+    return 0
+}
+
+cmd_db_create() {
+    local file=$DB new
+    (( $# <= 1 )) || { bad_usage "Usage: db create [NAME]"; return; }
+    if (( $# == 1 )); then resolve_db "$1" file || return 2; fi
+    if [[ -e $file ]]; then msg_err "A database already exists at $file"; return 1; fi
+    input_new_master new || return 1
+    create_db "$file" "$new" || return 1
+    new=""
+    msg_ok "Database $(hl "$(db_label "$file")") created at ${D}$file${N}"
+}
+
+cmd_db_delete() {
+    local file=$DB yes=0 pass label pos=()
+    while (( $# )); do
+        case $1 in
+            -y) yes=1 ;;
+            --) shift; pos+=("$@"); break ;;
+            -?*) bad_usage "Unknown option for db delete: $1"; return ;;
+            *)  pos+=("$1") ;;
+        esac
+        shift
+    done
+    (( ${#pos[@]} <= 1 )) || { bad_usage "Usage: db delete [NAME] [-y]"; return; }
+    if (( ${#pos[@]} == 1 )); then resolve_db "${pos[0]}" file || return 2; fi
+    [[ -f $file ]] || { msg_err "No database found at $file"; return 1; }
+    label=$(db_label "$file")
+
+    input_master "Master password of $label" pass || return 1
+    if ! check_db_pass "$file" "$pass"; then
+        pass=""
+        msg_err "Wrong password. The database was not deleted."
+        return 1
+    fi
+    pass=""
+    cli_confirm "Delete the database $(hl "$label") permanently?" "$yes" || return 1
+    delete_db_files "$file" || return 1
+    msg_ok "Database $(hl "$label") deleted"
+}
+
+cmd_db() {
+    local sub=${1:-}
+    (( $# )) && shift
+    case $sub in
+        list|ls)      cmd_db_list "$@" ;;
+        create|new)   cmd_db_create "$@" ;;
+        delete|rm)    cmd_db_delete "$@" ;;
+        "")           bad_usage "Missing db command: list, create or delete" ;;
+        *)            bad_usage "Unknown db command: $sub (use list, create or delete)" ;;
+    esac
+}
+
+run_command() {
+    local cmd=$1
+    shift
+    INTERACTIVE=0
+    case $cmd in
+        list|ls)          cmd_list "$@" ;;
+        show)             cmd_show "$@" ;;
+        add)              cmd_add "$@" ;;
+        copy-user)        cmd_copy_user "$@" ;;
+        copy-pass)        cmd_copy_pass "$@" ;;
+        set-pass)         cmd_set_pass "$@" ;;
+        set-desc)         cmd_set_desc "$@" ;;
+        delete|rm)        cmd_delete "$@" ;;
+        change-master)    cmd_change_master "$@" ;;
+        generate|gen)     cmd_generate "$@" ;;
+        db)               cmd_db "$@" ;;
+        help)             usage ;;
+        *)                bad_usage "Unknown command: $cmd" ;;
+    esac
+}
+
+main() {
+    local opt
+    case ${1:-} in
+        --help)    usage; exit 0 ;;
+        --version) echo "shkeep $VERSION"; exit 0 ;;
+    esac
+    while getopts ":f:d:P:hv" opt; do
+        case $opt in
+            f) DB=$OPTARG ;;
+            d) resolve_db "$OPTARG" DB || exit 2 ;;
+            P) PASS_FILE=$OPTARG ;;
+            h) usage; exit 0 ;;
+            v) echo "shkeep $VERSION"; exit 0 ;;
+            :) bad_usage "Option -$OPTARG requires an argument"; exit 2 ;;
+            *) bad_usage "Invalid option: -$OPTARG"; exit 2 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+
+    command -v openssl >/dev/null || { msg_err "openssl is required"; exit 1; }
+
+    trap cleanup EXIT
+    trap on_interrupt INT TERM
+
+    if (( $# )); then
+        run_command "$@"
+        exit $?
+    fi
+    interactive
 }
 
 # Run only when executed, not when sourced (allows testing the functions)

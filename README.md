@@ -41,6 +41,8 @@ One encrypted file. One master password. No daemons, no cloud, no dependencies b
 - 👀 **List entries without revealing passwords.** Passwords are always shown as `••••••••`.
 - 📋 **Copy a username or password to the clipboard**, automatically cleared after 20 seconds.
 - ✏️ **Change the password or description** of any entry.
+- 🗄️ **Several databases.** Create, switch between and delete vaults from the menu. Deleting one asks for its master password again.
+- ⌨️ **Scriptable.** Every menu action can also be run as a command (`shkeep copy-pass GitHub`), without opening the menu.
 - 🎲 **Random password generator** (20–128 characters, optional symbols), always mixing upper case, lower case and digits.
 - ⏱️ **Auto-lock** after 5 minutes of inactivity.
 - 🎨 **Colorful, easy-to-read interface** that degrades gracefully when colors are not available.
@@ -129,8 +131,10 @@ If you install with `--user` and `~/.local/bin` is not in your `PATH`, the insta
 ## Usage
 
 ```bash
-shkeep                  # open the default vault
-shkeep -f ~/work.db     # open (or create) another vault
+shkeep                  # open the default vault in the interactive menu
+shkeep -f ~/work.db     # open (or create) another vault by path
+shkeep -d work          # open the vault named "work" (~/.local/share/shkeep/work.db)
+shkeep COMMAND [args]   # run a single action without the menu (see below)
 shkeep -h               # help
 shkeep -v               # version
 ```
@@ -155,9 +159,67 @@ The first time you run shkeep, no vault exists yet. It offers to create one and 
 | `7` | **Generate random password** | Generates a password without saving it, and lets you copy it. |
 | `8` | **Delete entry** | Deletes an entry after asking for confirmation. |
 | `9` | **Change master password** | Re-encrypts the vault with a new master password. |
+| `10` | **Create database** | Creates a new vault from a name (stored in `~/.local/share/shkeep/NAME.db`) or a path, with its own master password. You can open it right away. |
+| `11` | **Switch database** | Lists your vaults and opens another one after asking for its master password. |
+| `12` | **Delete database** | Deletes a vault and its backup. You must type **its master password again** and confirm. If it is the open vault, shkeep closes. |
 | `0` | **Quit** | Closes the vault. You can also type `q`. |
 
 Every change is saved to disk immediately.
+
+### Commands (without the menu)
+
+Every action in the menu can also be run directly by passing it as arguments. shkeep does the job and exits, which makes it easy to use from scripts, aliases or keybindings.
+
+`ENTRY` is the entry number (as shown by `list`) or its exact title (case-insensitive).
+
+| Command | What it does |
+|---|---|
+| `shkeep list` | List entries (passwords hidden) |
+| `shkeep show ENTRY` | Show the details of an entry |
+| `shkeep add TITLE [-u USER] [-d DESC] [-p] [-l LEN] [-n] [-c]` | Add an entry. The password is generated, unless `-p` is given (then you type it) |
+| `shkeep copy-user ENTRY` | Copy the username to the clipboard |
+| `shkeep copy-pass ENTRY` | Copy the password to the clipboard |
+| `shkeep set-pass ENTRY [-p] [-l LEN] [-n] [-c]` | Change the password (generated, or typed with `-p`) |
+| `shkeep set-desc ENTRY "DESCRIPTION"` | Change the description (`""` clears it) |
+| `shkeep delete ENTRY [-y]` | Delete an entry |
+| `shkeep change-master` | Change the master password |
+| `shkeep generate [-l LEN] [-n] [-c]` | Generate a random password (prints it, or copies it with `-c`) |
+| `shkeep db list` | List the vaults in `~/.local/share/shkeep` |
+| `shkeep db create [NAME]` | Create a new vault (default: the current one, `-f`/`-d`) |
+| `shkeep db delete [NAME] [-y]` | Delete a vault. Always asks for its master password |
+
+Flags: `-p` type the password · `-l LEN` length (20–128, default 20) · `-n` no symbols · `-c` copy the password to the clipboard · `-y` don't ask for confirmation. `NAME` is a vault name or a path containing a `/`.
+
+Global options go **before** the command:
+
+```bash
+shkeep -d work list
+shkeep -f ~/Sync/home.db copy-pass GitHub
+shkeep add Netflix -u me@example.com -d "family account" -l 32 -c
+shkeep db create personal
+shkeep db delete personal
+```
+
+#### Passwords in commands
+
+Passwords are **never** accepted as arguments, because arguments are visible to other users in `ps` and end up in your shell history. Instead:
+
+- In a terminal, shkeep asks for them (without echoing).
+- When stdin is not a terminal, they are read from **stdin, one per line, in order** (the master password first).
+- `-P FILE` reads the master password from the first line of `FILE` (`-P -` means stdin).
+
+```bash
+# fully non-interactive: master password from a protected file
+shkeep -P ~/.config/shkeep/pass copy-pass GitHub
+
+# master password + the new entry's password, from stdin
+printf '%s\n%s\n' "$MASTER" "$NEW_PASS" | shkeep add Router -p
+
+# delete without any question (still needs the right master password)
+shkeep -P ~/.config/shkeep/pass db delete old -y
+```
+
+Commands exit with `0` on success, `1` on errors (wrong password, entry not found...) and `2` on usage errors. When not run in a terminal, anything that needs a confirmation (`delete`, `db delete`) must be given `-y`.
 
 ## Configuration
 
@@ -166,6 +228,7 @@ shkeep is configured with environment variables. Add them to your `~/.bashrc` or
 | Variable | Default | Description |
 |---|---|---|
 | `SHKEEP_DB` | `~/.local/share/shkeep/vault.db` | Path of the vault file |
+| `SHKEEP_DATA_DIR` | `~/.local/share/shkeep` | Folder where named vaults (`-d NAME`, `db create NAME`) live |
 | `SHKEEP_CLIP_TIMEOUT` | `20` | Seconds before the clipboard is cleared |
 | `SHKEEP_IDLE_TIMEOUT` | `300` | Seconds of inactivity in the menu before shkeep locks and exits |
 | `SHKEEP_COLOR` | `auto` | `auto` (colors only in a terminal), `always` or `never` |
@@ -246,7 +309,7 @@ rm -rf ~/.local/share/shkeep
 <details>
 <summary><b>Can I have more than one vault?</b></summary>
 
-Yes. Use `shkeep -f path/to/other.db`, or set `SHKEEP_DB`. If the file does not exist, shkeep offers to create it.
+Yes. Create them from the menu (option `10`) or with `shkeep db create NAME`, switch between them with option `11`, and open one directly with `shkeep -d NAME` or `shkeep -f path/to/other.db`. Each vault has its own master password.
 </details>
 
 <details>
