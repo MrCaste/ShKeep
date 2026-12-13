@@ -178,9 +178,9 @@ The first time you run shkeep, no vault exists yet. It offers to create one and 
 | `7` | **Generate random password** | Generates a password without saving it, and lets you copy it. |
 | `8` | **Delete entry** | Deletes an entry after asking for confirmation. |
 | `9` | **Change master password** | Re-encrypts the vault with a new master password. |
-| `10` | **Create database** | Creates a new vault from a name (stored in `~/.local/share/shkeep/NAME.db`) or a path, with its own master password. You can open it right away. |
-| `11` | **Switch database** | Lists your vaults and opens another one after asking for its master password. |
-| `12` | **Delete database** | Deletes a vault and its backup. You must type **its master password again** and confirm. If it is the open vault, shkeep closes. |
+| `10` | **Delete database** | Deletes a vault and its backup. You must type **its master password again** and confirm. If it is the open vault, shkeep closes. |
+| `11` | **Create database** | Creates a new vault from a name (stored in `~/.local/share/shkeep/NAME.db`) or a path, with its own master password. You can open it right away. |
+| `12` | **Switch database** | Lists your vaults and opens another one after asking for its master password. |
 | `0` | **Quit** | Closes the vault. You can also type `q`. |
 
 Every change is saved to disk immediately.
@@ -339,7 +339,7 @@ rm -rf ~/.local/share/shkeep
 <details>
 <summary><b>Can I have more than one vault?</b></summary>
 
-Yes. Create them from the menu (option `10`) or with `shkeep db create NAME`, switch between them with option `11`, and open one directly with `shkeep -d NAME` or `shkeep -f path/to/other.db`. Each vault has its own master password.
+Yes. Create them from the menu (option `11`) or with `shkeep db create NAME`, switch between them with option `12`, and open one directly with `shkeep -d NAME` or `shkeep -f path/to/other.db`. Each vault has its own master password.
 </details>
 
 <details>

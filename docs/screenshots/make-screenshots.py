@@ -385,7 +385,7 @@ def scene_menu(env):
 
 
 def scene_db_create(env):
-    out = drive(env, ["-d", "vault"], menu_steps("10") + [
+    out = drive(env, ["-d", "vault"], menu_steps("11") + [
         ("Name or path", "personal\r"),
         ("New master password", PERSONAL_MASTER + "\r"),
         ("Repeat the master password", PERSONAL_MASTER + "\r"),
@@ -397,7 +397,7 @@ def scene_db_create(env):
 
 
 def scene_db_delete(env):
-    out = drive(env, ["-d", "vault"], menu_steps("12") + [
+    out = drive(env, ["-d", "vault"], menu_steps("10") + [
         ("Database", "old-laptop\r"),
         ("Master password of", PERSONAL_MASTER + "\r"),
         ("permanently", "y\r"),

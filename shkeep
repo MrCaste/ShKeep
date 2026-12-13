@@ -792,10 +792,10 @@ show_menu() {
     menu_group "$R" "MANAGE"
     menu_item "$R" 8 "Delete entry"
     menu_item "$R" 9 "Change master password"
+    menu_item "$R" 10 "Delete database"
     menu_group "$G" "DATABASES"
-    menu_item "$G" 10 "Create database"
-    menu_item "$G" 11 "Switch database"
-    menu_item "$G" 12 "Delete database"
+    menu_item "$G" 11 "Create database"
+    menu_item "$G" 12 "Switch database"
     echo
     menu_item "$D" 0 "${D}Quit${N}"
     echo
@@ -822,9 +822,9 @@ interactive() {
             7)  action_generate ;;
             8)  action_delete ;;
             9)  action_change_master ;;
-            10) action_db_create ;;
-            11) action_db_switch ;;
-            12) action_db_delete ;;
+            10) action_db_delete ;;
+            11) action_db_create ;;
+            12) action_db_switch ;;
             0|q|Q) msg_ok "Goodbye! Database closed."; exit 0 ;;
             *) msg_err "Invalid option"; sleep 1 ;;
         esac
