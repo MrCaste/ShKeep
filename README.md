@@ -14,7 +14,7 @@ One encrypted file. One master password. No daemons, no cloud, no dependencies b
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-<img src="docs/screenshots/menu.png" alt="shkeep main menu" width="520">
+<img src="docs/screenshots/menu.png" alt="shkeep main menu" width="560">
 
 </div>
 
@@ -29,6 +29,7 @@ One encrypted file. One master password. No daemons, no cloud, no dependencies b
 - [Configuration](#configuration)
 - [Security](#security)
 - [Backups and recovery](#backups-and-recovery)
+- [Updating the screenshots](#updating-the-screenshots)
 - [Uninstall](#uninstall)
 - [FAQ](#faq)
 - [License](#license)
@@ -79,6 +80,24 @@ Pick an entry and its password goes straight to your clipboard. It is cleared af
 Each character class gets its own color, which makes similar-looking characters like `O`/`0` or `l`/`1` easy to tell apart.
 
 <img src="docs/screenshots/generator.png" alt="Password generator" width="480">
+
+### Creating a database
+
+Keep separate vaults (personal, work...), each with its own master password. Give it a name and it is stored next to your default vault, or give a full path. You can open it right away.
+
+<img src="docs/screenshots/db-create.png" alt="Creating a database" width="820">
+
+### Deleting a database
+
+Pick a vault from the list. Before anything is deleted, shkeep asks for **that vault's master password again** and then for confirmation. A wrong password leaves the vault untouched.
+
+<img src="docs/screenshots/db-delete.png" alt="Deleting a database" width="880">
+
+### Commands without the menu
+
+Every menu action can be run straight from your shell. shkeep only asks for the master password, does the job and exits.
+
+<img src="docs/screenshots/cli.png" alt="Running shkeep commands without the menu" width="880">
 
 ## Installation
 
@@ -291,6 +310,17 @@ The first line is the `SHKEEP1` header. Every other line is one entry made of fo
 ```bash
 echo 'R2l0SHVi' | base64 -d    # → GitHub
 ```
+
+## Updating the screenshots
+
+The screenshots in this README are generated from the real program, using throwaway demo vaults (your vault and your clipboard are never touched). After changing the interface, regenerate them with:
+
+```bash
+docs/screenshots/make-screenshots.py            # every screenshot
+docs/screenshots/make-screenshots.py menu cli   # only some of them
+```
+
+It needs `python3`, `chromium`, the JetBrains Mono font and an emoji font. The scenes it can regenerate are `unlock`, `menu`, `db-create`, `db-delete` and `cli`.
 
 ## Uninstall
 
